@@ -1,162 +1,124 @@
 // claude_edit.go
 //
-// A small CLI that sends one or more source files plus an instruction to the
-// Claude API, then writes Claude's updated version back to disk (after showing
-// a diff and asking for confirmation).
+// Applies code edits described in a response.md file to your local source
+// files. No API key and no network access are needed: you chat with Claude as
+// usual, save its answer as response.md, and run this tool.
 //
-// Setup:
-//   export ANTHROPIC_API_KEY="your-key"        (macOS/Linux)
-//   setx ANTHROPIC_API_KEY "your-key"          (Windows, then reopen terminal)
+// WORKFLOW
+//  1. Run:  go run claude_edit.go -format
+//     and paste the printed instructions into the chat together with your
+//     code and your request. Claude will answer in a machine-readable format.
+//  2. Save Claude's answer as response.md (download the file if Claude made
+//     one, or copy the text into a new response.md).
+//  3. Apply it:
+//     go run claude_edit.go -dir "D:\Project\GO\My Project" -response response.md
+//     The tool shows a diff, asks for confirmation, backs up the original to
+//     <file>.bak, and writes the update.
 //
-// Usage (flags must come BEFORE file names):
-//   go run claude_edit.go -prompt "add error handling and doc comments" main.go
-//   go run claude_edit.go -prompt "rename getData to fetchData" -yes a.go b.go
-//   go run claude_edit.go -prompt "refactor into smaller functions" -dry-run main.go
+// RESPONSE FORMAT (what the tool understands)
 //
-// Merge a snippet you got from a chat answer (no manual copy/paste into the code):
-//   1. Save the snippet to a text file, e.g. snippet.txt
-//        macOS:   pbpaste > snippet.txt
-//        Windows: Get-Clipboard > snippet.txt   (PowerShell)
-//        Linux:   xclip -o > snippet.txt
-//   2. go run claude_edit.go -snippet snippet.txt main.go
-//      (add -prompt "put it inside handleLogin" to say where it should go)
+//	### FILE: main.go
+//	<<<<<<< SEARCH
+//	exact existing lines to replace
+//	=======
+//	new lines
+//	>>>>>>> REPLACE
 //
-// Or build once:
-//   go build -o claude-edit claude_edit.go
-//   ./claude-edit -prompt "..." path/to/file.go
+//	- Several SEARCH/REPLACE blocks per file are allowed, applied in order.
+//	- Empty SEARCH = append the new lines to the end of the file.
+//	- Replace or create a whole file:
+//	    <<<<<<< WHOLE_FILE
+//	    full file content
+//	    >>>>>>> END
+//	- Any text outside the blocks (explanations, markdown fences) is ignored.
+//
+// FLAGS (before any other arguments)
+//
+//	-response  path to the response file (default "response.md")
+//	-dir       project folder that the "### FILE:" paths are relative to (default ".")
+//	-yes       apply without asking
+//	-dry-run   show diffs only, write nothing
+//	-format    print the instructions to paste into the chat, then exit
 package main
 
 import (
 	"bufio"
 	"bytes"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"time"
 )
 
-const (
-	apiURL       = "https://api.anthropic.com/v1/messages"
-	apiVersion   = "2023-06-01"
-	defaultModel = "claude-sonnet-5-5"
-)
-
-const systemPrompt = `You are a precise code-editing assistant.
-You will receive one source file and an instruction describing a change.
-
-Respond in exactly this format and nothing else:
-
-<explanation>
-One to five short sentences describing what you changed and why.
-</explanation>
-<updated_file>
-THE COMPLETE UPDATED FILE CONTENT
-</updated_file>
+const formatInstructions = `Reply in the "response.md" edit format so a local tool can apply it automatically.
 
 Rules:
-- Always return the COMPLETE file, never a snippet, and never use placeholders such as "... rest of code ...".
-- Do not wrap the file in markdown code fences.
-- Preserve the existing language, formatting, naming style, and unrelated code.
-- If no change is needed, return the file unchanged and say so in the explanation.`
+- For each file to change, start with a line:  ### FILE: relative/path/to/file.go
+- Then one or more edit blocks:
+<<<<<<< SEARCH
+exact existing lines to replace (copy them exactly from my file; include enough lines to be unique)
+=======
+the new lines
+>>>>>>> REPLACE
+- To add new code at the end of a file, leave the SEARCH part empty.
+- To replace or create a whole file, use:
+<<<<<<< WHOLE_FILE
+full file content
+>>>>>>> END
+- Do not put markdown code fences inside the blocks. Put explanations outside the blocks.
+- Provide the answer as a downloadable file named response.md.`
 
-// ---------- API types ----------
+type opKind int
 
-type message struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+const (
+	opSearchReplace opKind = iota
+	opWholeFile
+)
+
+type edit struct {
+	kind    opKind
+	search  string
+	replace string
+	line    int // line number in response.md where the block starts
 }
 
-type request struct {
-	Model     string    `json:"model"`
-	MaxTokens int       `json:"max_tokens"`
-	System    string    `json:"system"`
-	Messages  []message `json:"messages"`
+type fileEdits struct {
+	path  string
+	edits []edit
 }
 
-type apiError struct {
-	Type    string `json:"type"`
-	Message string `json:"message"`
-}
-
-type response struct {
-	Content []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	} `json:"content"`
-	StopReason string    `json:"stop_reason"`
-	Error      *apiError `json:"error,omitempty"`
-}
-
-type config struct {
-	apiKey    string
-	model     string
-	prompt    string
-	snippet   string
-	maxTokens int
-	autoYes   bool
-	dryRun    bool
-}
+var stdin = bufio.NewReader(os.Stdin)
 
 // ---------- main ----------
 
 func main() {
-	prompt := flag.String("prompt", "", "instruction describing the change (required unless -snippet is used)")
-	snippetFile := flag.String("snippet", "", "path to a text file holding a code snippet to merge into the target file(s)")
-	model := flag.String("model", envOr("CLAUDE_MODEL", defaultModel), "Claude model ID (or set CLAUDE_MODEL)")
-	maxTokens := flag.Int("max-tokens", 8000, "maximum output tokens (raise for large files)")
+	respPath := flag.String("response", "response.md", "path to the response file saved from Claude")
+	dir := flag.String("dir", ".", "project folder that file paths in the response are relative to")
 	yes := flag.Bool("yes", false, "apply changes without asking for confirmation")
-	dry := flag.Bool("dry-run", false, "show the diff but do not write any files")
-
-	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: %s -prompt \"instruction\" [flags] file1 [file2 ...]\n\nFlags (must come before file names):\n", filepath.Base(os.Args[0]))
-		flag.PrintDefaults()
-	}
+	dry := flag.Bool("dry-run", false, "show diffs but do not write any files")
+	format := flag.Bool("format", false, "print the instructions to paste into the chat, then exit")
 	flag.Parse()
 
-	files := flag.Args()
-	if (*prompt == "" && *snippetFile == "") || len(files) == 0 {
-		flag.Usage()
-		os.Exit(2)
+	if *format {
+		fmt.Println(formatInstructions)
+		return
 	}
 
-	snippet := ""
-	if *snippetFile != "" {
-		b, err := os.ReadFile(*snippetFile)
-		if err != nil {
-			fatal(fmt.Errorf("read snippet file: %w", err))
-		}
-		snippet = strings.TrimSpace(string(b))
-		if snippet == "" {
-			fatal(errors.New("snippet file is empty"))
-		}
+	raw, err := os.ReadFile(*respPath)
+	if err != nil {
+		fatal(fmt.Errorf("read response file: %w", err))
 	}
-
-	apiKey := os.Getenv("ANTHROPIC_API_KEY")
-	if apiKey == "" {
-		fatal(errors.New("ANTHROPIC_API_KEY is not set"))
-	}
-
-	cfg := config{
-		apiKey:    apiKey,
-		model:     *model,
-		prompt:    *prompt,
-		snippet:   snippet,
-		maxTokens: *maxTokens,
-		autoYes:   *yes,
-		dryRun:    *dry,
+	files, err := parseResponse(string(raw))
+	if err != nil {
+		fatal(err)
 	}
 
 	failed := 0
-	for _, f := range files {
-		if err := processFile(f, cfg); err != nil {
-			fmt.Fprintf(os.Stderr, "✗ %s: %v\n", f, err)
+	for _, fe := range files {
+		if err := processFile(*dir, fe, *yes, *dry); err != nil {
+			fmt.Fprintf(os.Stderr, "✗ %s: %v\n", fe.path, err)
 			failed++
 		}
 	}
@@ -165,203 +127,401 @@ func main() {
 	}
 }
 
-// ---------- core logic ----------
+// ---------- parsing ----------
 
-func processFile(path string, cfg config) error {
-	orig, err := os.ReadFile(path)
-	if err != nil {
-		return fmt.Errorf("read file: %w", err)
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
+func parseResponse(data string) ([]*fileEdits, error) {
+	lines := strings.Split(strings.ReplaceAll(data, "\r\n", "\n"), "\n")
 
-	instruction := cfg.prompt
-	if cfg.snippet != "" {
-		if instruction == "" {
-			instruction = "Merge the snippet below into the file."
-		}
-		instruction += "\n\nSnippet to apply (merge it into the correct place in the file, " +
-			"replacing any existing code it supersedes, without duplicating code):\n" +
-			"<snippet>\n" + cfg.snippet + "\n</snippet>"
-	}
+	var files []*fileEdits
+	byPath := map[string]*fileEdits{}
+	var cur *fileEdits
 
-	userMsg := fmt.Sprintf(
-		"File name: %s\n\nInstruction:\n%s\n\n<current_file>\n%s\n</current_file>",
-		filepath.Base(path), instruction, string(orig),
+	const (
+		outside = iota
+		inSearch
+		inReplace
+		inWhole
 	)
+	state := outside
+	var search, replace []string
+	start := 0
 
-	fmt.Printf("→ Asking %s to update %s ...\n", cfg.model, path)
-	text, stop, err := callClaude(cfg, systemPrompt, userMsg)
+	for i, raw := range lines {
+		n := i + 1
+		line := strings.TrimRight(raw, " \t\r")
+
+		switch state {
+		case outside:
+			trim := strings.TrimSpace(raw)
+			switch {
+			case strings.HasPrefix(trim, "### FILE:"):
+				p := strings.Trim(strings.TrimSpace(strings.TrimPrefix(trim, "### FILE:")), "`\"'")
+				if p == "" {
+					return nil, fmt.Errorf("response line %d: empty file name after \"### FILE:\"", n)
+				}
+				if fe, ok := byPath[p]; ok {
+					cur = fe
+				} else {
+					cur = &fileEdits{path: p}
+					byPath[p] = cur
+					files = append(files, cur)
+				}
+			case line == "<<<<<<< SEARCH", line == "<<<<<<< WHOLE_FILE":
+				if cur == nil {
+					return nil, fmt.Errorf("response line %d: edit block found before any \"### FILE:\" line", n)
+				}
+				start = n
+				search, replace = nil, nil
+				if line == "<<<<<<< SEARCH" {
+					state = inSearch
+				} else {
+					state = inWhole
+				}
+			}
+
+		case inSearch:
+			if line == "=======" {
+				state = inReplace
+			} else {
+				search = append(search, raw)
+			}
+
+		case inReplace:
+			if line == ">>>>>>> REPLACE" {
+				cur.edits = append(cur.edits, edit{
+					kind:    opSearchReplace,
+					search:  strings.Trim(strings.Join(search, "\n"), "\n"),
+					replace: strings.Trim(strings.Join(replace, "\n"), "\n"),
+					line:    start,
+				})
+				state = outside
+			} else {
+				replace = append(replace, raw)
+			}
+
+		case inWhole:
+			if line == ">>>>>>> END" {
+				cur.edits = append(cur.edits, edit{
+					kind:    opWholeFile,
+					replace: strings.Join(replace, "\n") + "\n",
+					line:    start,
+				})
+				state = outside
+			} else {
+				replace = append(replace, raw)
+			}
+		}
+	}
+
+	if state != outside {
+		return nil, fmt.Errorf("response line %d: edit block was never closed", start)
+	}
+
+	var withEdits []*fileEdits
+	for _, fe := range files {
+		if len(fe.edits) > 0 {
+			withEdits = append(withEdits, fe)
+		}
+	}
+	if len(withEdits) == 0 {
+		return nil, errors.New("no edit blocks found in the response file (run with -format to see the expected format)")
+	}
+	return withEdits, nil
+}
+
+// ---------- applying edits ----------
+
+func processFile(dir string, fe *fileEdits, autoYes, dry bool) error {
+	full, err := resolvePath(dir, fe.path)
 	if err != nil {
 		return err
 	}
-	if stop == "max_tokens" {
-		return errors.New("response was cut off (hit max tokens); raise -max-tokens and retry. Nothing was changed")
+
+	var origBytes []byte
+	exists := true
+	mode := os.FileMode(0o644)
+	if b, rerr := os.ReadFile(full); rerr == nil {
+		origBytes = b
+		if st, serr := os.Stat(full); serr == nil {
+			mode = st.Mode().Perm()
+		}
+	} else if errors.Is(rerr, os.ErrNotExist) {
+		exists = false
+	} else {
+		return fmt.Errorf("read file: %w", rerr)
 	}
 
-	explanation, _ := extractTag(text, "explanation")
-	updated, ok := extractTag(text, "updated_file")
-	if !ok {
-		return errors.New("response did not contain an <updated_file> block; nothing was changed")
-	}
-	updated = cleanFileContent(updated)
+	// Work with \n internally, restore Windows line endings when writing.
+	crlf := bytes.Contains(origBytes, []byte("\r\n"))
+	orig := strings.ReplaceAll(string(origBytes), "\r\n", "\n")
 
-	if strings.TrimSpace(explanation) != "" {
-		fmt.Printf("\nClaude: %s\n", strings.TrimSpace(explanation))
+	updated, err := applyEdits(orig, exists, fe.edits)
+	if err != nil {
+		return fmt.Errorf("%w (nothing was changed in this file)", err)
 	}
-
-	if updated == string(orig) {
-		fmt.Println("✓ No changes needed.")
+	if exists && updated == orig {
+		fmt.Printf("✓ %s: no changes needed\n", fe.path)
 		return nil
 	}
 
-	showDiff(path, orig, []byte(updated))
+	tag := ""
+	if !exists {
+		tag = "(new file) "
+	}
+	fmt.Printf("\n=== %s %s===\n", fe.path, tag)
+	printDiff(orig, updated)
+	fmt.Println()
 
-	if cfg.dryRun {
-		fmt.Println("(dry-run) no files written.")
+	if dry {
+		fmt.Println("(dry-run) nothing written.")
 		return nil
 	}
-
-	if !cfg.autoYes && !confirm(fmt.Sprintf("Apply changes to %s?", path)) {
+	if !autoYes && !confirm(fmt.Sprintf("Apply changes to %s?", fe.path)) {
 		fmt.Println("Skipped.")
 		return nil
 	}
 
-	// Backup the original, then write the update.
-	if err := os.WriteFile(path+".bak", orig, info.Mode().Perm()); err != nil {
-		return fmt.Errorf("write backup: %w", err)
+	out := updated
+	if crlf {
+		out = strings.ReplaceAll(updated, "\n", "\r\n")
 	}
-	if err := os.WriteFile(path, []byte(updated), info.Mode().Perm()); err != nil {
+
+	if exists {
+		if err := os.WriteFile(full+".bak", origBytes, mode); err != nil {
+			return fmt.Errorf("write backup: %w", err)
+		}
+	} else if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		return fmt.Errorf("create folder: %w", err)
+	}
+	if err := os.WriteFile(full, []byte(out), mode); err != nil {
 		return fmt.Errorf("write file: %w", err)
 	}
-	fmt.Printf("✓ Updated %s (backup: %s.bak)\n", path, path)
+
+	if exists {
+		fmt.Printf("✓ Updated %s (backup: %s.bak)\n", full, full)
+	} else {
+		fmt.Printf("✓ Created %s\n", full)
+	}
 	return nil
 }
 
-func callClaude(cfg config, system, user string) (text, stopReason string, err error) {
-	body, err := json.Marshal(request{
-		Model:     cfg.model,
-		MaxTokens: cfg.maxTokens,
-		System:    system,
-		Messages:  []message{{Role: "user", Content: user}},
-	})
-	if err != nil {
-		return "", "", err
-	}
+func applyEdits(content string, exists bool, edits []edit) (string, error) {
+	for _, e := range edits {
+		switch e.kind {
+		case opWholeFile:
+			content = e.replace
 
-	req, err := http.NewRequest(http.MethodPost, apiURL, bytes.NewReader(body))
-	if err != nil {
-		return "", "", err
-	}
-	req.Header.Set("content-type", "application/json")
-	req.Header.Set("x-api-key", cfg.apiKey)
-	req.Header.Set("anthropic-version", apiVersion)
-
-	client := &http.Client{Timeout: 5 * time.Minute}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", "", fmt.Errorf("request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", "", err
-	}
-
-	var parsed response
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return "", "", fmt.Errorf("bad API response (HTTP %d): %s", resp.StatusCode, truncate(string(raw), 300))
-	}
-	if resp.StatusCode != http.StatusOK || parsed.Error != nil {
-		msg := truncate(string(raw), 300)
-		if parsed.Error != nil {
-			msg = parsed.Error.Type + ": " + parsed.Error.Message
-		}
-		return "", "", fmt.Errorf("API error (HTTP %d): %s", resp.StatusCode, msg)
-	}
-
-	var sb strings.Builder
-	for _, c := range parsed.Content {
-		if c.Type == "text" {
-			sb.WriteString(c.Text)
+		case opSearchReplace:
+			if strings.TrimSpace(e.search) == "" {
+				// Empty SEARCH: append to the end of the file.
+				if content != "" {
+					if !strings.HasSuffix(content, "\n") {
+						content += "\n"
+					}
+					content += "\n"
+				}
+				content += e.replace + "\n"
+				continue
+			}
+			if !exists {
+				return "", fmt.Errorf("response line %d: the file does not exist, so a SEARCH/REPLACE block cannot be applied", e.line)
+			}
+			next, err := replaceOnce(content, e.search, e.replace)
+			if err != nil {
+				return "", fmt.Errorf("response line %d: %w", e.line, err)
+			}
+			content = next
 		}
 	}
-	return sb.String(), parsed.StopReason, nil
+	return content, nil
+}
+
+// replaceOnce replaces the single occurrence of search in content. If there is
+// no exact match it retries ignoring trailing whitespace on each line.
+func replaceOnce(content, search, replace string) (string, error) {
+	count := strings.Count(content, search)
+	if count == 1 {
+		return strings.Replace(content, search, replace, 1), nil
+	}
+	if count > 1 {
+		return "", fmt.Errorf("SEARCH text matches %d places; it must be unique", count)
+	}
+
+	norm := func(s string) string { return strings.TrimRight(s, " \t\r") }
+	cl := strings.Split(content, "\n")
+	sl := strings.Split(search, "\n")
+
+	var hits []int
+	for i := 0; i+len(sl) <= len(cl); i++ {
+		ok := true
+		for j := range sl {
+			if norm(cl[i+j]) != norm(sl[j]) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			hits = append(hits, i)
+		}
+	}
+	if len(hits) == 0 {
+		return "", errors.New("SEARCH text not found in the file (has the file changed since you sent it to Claude?)")
+	}
+	if len(hits) > 1 {
+		return "", fmt.Errorf("SEARCH text matches %d places; it must be unique", len(hits))
+	}
+
+	h := hits[0]
+	out := append([]string{}, cl[:h]...)
+	if replace != "" {
+		out = append(out, strings.Split(replace, "\n")...)
+	}
+	out = append(out, cl[h+len(sl):]...)
+	return strings.Join(out, "\n"), nil
+}
+
+// resolvePath joins dir and rel, refusing absolute paths and paths that
+// escape the project folder.
+func resolvePath(dir, rel string) (string, error) {
+	rel = filepath.FromSlash(strings.TrimSpace(rel))
+	if filepath.IsAbs(rel) || filepath.VolumeName(rel) != "" {
+		return "", errors.New("absolute paths are not allowed in the response file")
+	}
+	clean := filepath.Clean(rel)
+	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return "", errors.New("path escapes the project folder")
+	}
+	return filepath.Join(dir, clean), nil
+}
+
+// ---------- diff ----------
+
+type dline struct {
+	op   rune // ' ', '-', '+'
+	text string
+}
+
+func splitLines(s string) []string {
+	if s == "" {
+		return nil
+	}
+	l := strings.Split(s, "\n")
+	if l[len(l)-1] == "" {
+		l = l[:len(l)-1]
+	}
+	return l
+}
+
+// diffLines computes a line diff using the longest common subsequence on the
+// part of the files between the common prefix and common suffix.
+func diffLines(a, b []string) ([]dline, bool) {
+	pre := 0
+	for pre < len(a) && pre < len(b) && a[pre] == b[pre] {
+		pre++
+	}
+	suf := 0
+	for suf < len(a)-pre && suf < len(b)-pre && a[len(a)-1-suf] == b[len(b)-1-suf] {
+		suf++
+	}
+	am, bm := a[pre:len(a)-suf], b[pre:len(b)-suf]
+	n, m := len(am), len(bm)
+	if n*m > 4000000 {
+		return nil, false
+	}
+
+	t := make([]int32, (n+1)*(m+1))
+	idx := func(i, j int) int { return i*(m+1) + j }
+	for i := n - 1; i >= 0; i-- {
+		for j := m - 1; j >= 0; j-- {
+			switch {
+			case am[i] == bm[j]:
+				t[idx(i, j)] = t[idx(i+1, j+1)] + 1
+			case t[idx(i+1, j)] >= t[idx(i, j+1)]:
+				t[idx(i, j)] = t[idx(i+1, j)]
+			default:
+				t[idx(i, j)] = t[idx(i, j+1)]
+			}
+		}
+	}
+
+	var out []dline
+	for _, l := range a[:pre] {
+		out = append(out, dline{' ', l})
+	}
+	i, j := 0, 0
+	for i < n && j < m {
+		switch {
+		case am[i] == bm[j]:
+			out = append(out, dline{' ', am[i]})
+			i++
+			j++
+		case t[idx(i+1, j)] >= t[idx(i, j+1)]:
+			out = append(out, dline{'-', am[i]})
+			i++
+		default:
+			out = append(out, dline{'+', bm[j]})
+			j++
+		}
+	}
+	for ; i < n; i++ {
+		out = append(out, dline{'-', am[i]})
+	}
+	for ; j < m; j++ {
+		out = append(out, dline{'+', bm[j]})
+	}
+	for _, l := range a[len(a)-suf:] {
+		out = append(out, dline{' ', l})
+	}
+	return out, true
+}
+
+func printDiff(oldText, newText string) {
+	a, b := splitLines(oldText), splitLines(newText)
+	d, ok := diffLines(a, b)
+	if !ok {
+		fmt.Printf("(file too large to diff) %d lines -> %d lines\n", len(a), len(b))
+		return
+	}
+
+	const ctx = 2
+	show := make([]bool, len(d))
+	for i, l := range d {
+		if l.op == ' ' {
+			continue
+		}
+		lo, hi := i-ctx, i+ctx
+		if lo < 0 {
+			lo = 0
+		}
+		if hi > len(d)-1 {
+			hi = len(d) - 1
+		}
+		for k := lo; k <= hi; k++ {
+			show[k] = true
+		}
+	}
+
+	skipped := false
+	for i, l := range d {
+		if !show[i] {
+			if !skipped {
+				fmt.Println("   ...")
+				skipped = true
+			}
+			continue
+		}
+		skipped = false
+		fmt.Printf("%c %s\n", l.op, l.text)
+	}
 }
 
 // ---------- helpers ----------
 
-// extractTag returns the text between <tag> and the LAST </tag>, so file
-// contents that mention the tag name internally don't break parsing.
-func extractTag(s, tag string) (string, bool) {
-	open, closeTag := "<"+tag+">", "</"+tag+">"
-	start := strings.Index(s, open)
-	end := strings.LastIndex(s, closeTag)
-	if start == -1 || end == -1 || end < start {
-		return "", false
-	}
-	return s[start+len(open) : end], true
-}
-
-// cleanFileContent strips the wrapper newlines and any accidental markdown
-// fences, and guarantees a single trailing newline.
-func cleanFileContent(s string) string {
-	s = strings.Trim(s, "\r\n")
-	if strings.HasPrefix(s, "```") {
-		if i := strings.Index(s, "\n"); i != -1 {
-			s = s[i+1:]
-		}
-		s = strings.TrimSuffix(strings.TrimRight(s, "\r\n"), "```")
-		s = strings.Trim(s, "\r\n")
-	}
-	return s + "\n"
-}
-
-func showDiff(path string, orig, updated []byte) {
-	diffBin, err := exec.LookPath("diff")
-	if err != nil {
-		fmt.Printf("\n(no `diff` tool found) %d lines -> %d lines\n",
-			bytes.Count(orig, []byte("\n")), bytes.Count(updated, []byte("\n")))
-		return
-	}
-	tmp, err := os.CreateTemp("", "claude-edit-*"+filepath.Ext(path))
-	if err != nil {
-		return
-	}
-	defer os.Remove(tmp.Name())
-	tmp.Write(updated)
-	tmp.Close()
-
-	fmt.Println()
-	cmd := exec.Command(diffBin, "-u", path, tmp.Name())
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	_ = cmd.Run() // diff exits 1 when files differ; that's expected
-	fmt.Println()
-}
-
 func confirm(q string) bool {
 	fmt.Printf("%s [y/N]: ", q)
-	ans, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	ans, _ := stdin.ReadString('\n')
 	ans = strings.ToLower(strings.TrimSpace(ans))
 	return ans == "y" || ans == "yes"
-}
-
-func envOr(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return fallback
-}
-
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "..."
 }
 
 func fatal(err error) {
