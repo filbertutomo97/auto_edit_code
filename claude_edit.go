@@ -36,6 +36,9 @@
 //
 //	-response  path to the response file (default "response.md")
 //	-dir       project folder that the "### FILE:" paths are relative to (default ".")
+//	-file      apply the response to THIS file instead of the name written in the
+//	           response. Absolute path, or relative to -dir. The "### FILE:" line
+//	           may then be left out. Only valid when the response targets one file.
 //	-yes       apply without asking
 //	-dry-run   show diffs only, write nothing
 //	-format    print the instructions to paste into the chat, then exit
@@ -85,8 +88,9 @@ type edit struct {
 }
 
 type fileEdits struct {
-	path  string
-	edits []edit
+	path     string
+	edits    []edit
+	explicit bool // path was given with -file rather than taken from the response
 }
 
 var stdin = bufio.NewReader(os.Stdin)
@@ -96,6 +100,7 @@ var stdin = bufio.NewReader(os.Stdin)
 func main() {
 	respPath := flag.String("response", "response.md", "path to the response file saved from Claude")
 	dir := flag.String("dir", ".", "project folder that file paths in the response are relative to")
+	file := flag.String("file", "", "apply the response to this file (absolute, or relative to -dir) instead of the name in the response")
 	yes := flag.Bool("yes", false, "apply changes without asking for confirmation")
 	dry := flag.Bool("dry-run", false, "show diffs but do not write any files")
 	format := flag.Bool("format", false, "print the instructions to paste into the chat, then exit")
@@ -110,9 +115,17 @@ func main() {
 	if err != nil {
 		fatal(fmt.Errorf("read response file: %w", err))
 	}
-	files, err := parseResponse(string(raw))
+	files, err := parseResponse(string(raw), *file != "")
 	if err != nil {
 		fatal(err)
+	}
+
+	if *file != "" {
+		if len(files) != 1 {
+			fatal(fmt.Errorf("-file can only be used when the response targets one file, but it contains %d; remove -file or split the response", len(files)))
+		}
+		files[0].path = *file
+		files[0].explicit = true
 	}
 
 	failed := 0
@@ -129,7 +142,7 @@ func main() {
 
 // ---------- parsing ----------
 
-func parseResponse(data string) ([]*fileEdits, error) {
+func parseResponse(data string, allowHeaderless bool) ([]*fileEdits, error) {
 	lines := strings.Split(strings.ReplaceAll(data, "\r\n", "\n"), "\n")
 
 	var files []*fileEdits
@@ -168,7 +181,12 @@ func parseResponse(data string) ([]*fileEdits, error) {
 				}
 			case line == "<<<<<<< SEARCH", line == "<<<<<<< WHOLE_FILE":
 				if cur == nil {
-					return nil, fmt.Errorf("response line %d: edit block found before any \"### FILE:\" line", n)
+					if !allowHeaderless {
+						return nil, fmt.Errorf("response line %d: edit block found before any \"### FILE:\" line (or name the target with -file)", n)
+					}
+					// No "### FILE:" line: the target is supplied by -file.
+					cur = &fileEdits{}
+					files = append(files, cur)
 				}
 				start = n
 				search, replace = nil, nil
@@ -232,7 +250,7 @@ func parseResponse(data string) ([]*fileEdits, error) {
 // ---------- applying edits ----------
 
 func processFile(dir string, fe *fileEdits, autoYes, dry bool) error {
-	full, err := resolvePath(dir, fe.path)
+	full, err := resolveTarget(dir, fe)
 	if err != nil {
 		return err
 	}
@@ -378,6 +396,20 @@ func replaceOnce(content, search, replace string) (string, error) {
 	}
 	out = append(out, cl[h+len(sl):]...)
 	return strings.Join(out, "\n"), nil
+}
+
+// resolveTarget returns the file to edit. A path typed by the user with -file
+// may be absolute or relative to dir. A path that came from the response file
+// is restricted to the project folder (see resolvePath).
+func resolveTarget(dir string, fe *fileEdits) (string, error) {
+	if fe.explicit {
+		p := filepath.FromSlash(strings.TrimSpace(fe.path))
+		if filepath.IsAbs(p) {
+			return filepath.Clean(p), nil
+		}
+		return filepath.Join(dir, p), nil
+	}
+	return resolvePath(dir, fe.path)
 }
 
 // resolvePath joins dir and rel, refusing absolute paths and paths that
